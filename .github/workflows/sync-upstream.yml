@@ -1,0 +1,91 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'vento996/gpt_image_playground'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Merge CookSleep upstream
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "vento996"
+          git config user.email "298114520+vento996@users.noreply.github.com"
+
+          git remote add upstream https://github.com/CookSleep/gpt_image_playground.git
+          git fetch --no-tags origin main
+          git fetch --no-tags upstream main
+          git switch main
+          git reset --hard origin/main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already contains CookSleep/main."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          custom_dir="$RUNNER_TEMP/gpt-image-playground-custom"
+          mkdir -p "$custom_dir/.github/workflows"
+          cp vercel.json "$custom_dir/vercel.json"
+          cp .github/workflows/sync-upstream.yml "$custom_dir/.github/workflows/sync-upstream.yml"
+          cp .github/workflows/vercel-tag-deploy.yml "$custom_dir/.github/workflows/vercel-tag-deploy.yml"
+
+          merge_status=0
+          git merge --no-ff --no-commit -X theirs upstream/main || merge_status=$?
+
+          cp "$custom_dir/vercel.json" vercel.json
+          cp "$custom_dir/.github/workflows/sync-upstream.yml" .github/workflows/sync-upstream.yml
+          cp "$custom_dir/.github/workflows/vercel-tag-deploy.yml" .github/workflows/vercel-tag-deploy.yml
+          git add vercel.json .github/workflows/sync-upstream.yml .github/workflows/vercel-tag-deploy.yml
+
+          unresolved="$(git diff --name-only --diff-filter=U || true)"
+          if [ -n "$unresolved" ]; then
+            echo "Upstream sync has unresolved conflicts:"
+            echo "$unresolved"
+            exit "$merge_status"
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No upstream changes to commit."
+            git merge --abort || true
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_short="$(git rev-parse --short upstream/main)"
+          git commit -m "Sync upstream CookSleep/gpt_image_playground@${upstream_short}"
+          git push origin HEAD:main
+          echo "synced=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Vercel deployment
+        if: steps.sync.outputs.synced == 'true'
+        env:
+          VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+        shell: bash
+        run: |
+          if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
+            echo "::error::VERCEL_DEPLOY_HOOK secret is not set."
+            exit 1
+          fi
+
+          curl --fail --show-error --silent --connect-timeout 15 --max-time 60 \
+            --request POST "$VERCEL_DEPLOY_HOOK"
+          echo "Vercel deployment requested."
